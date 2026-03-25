@@ -21,6 +21,7 @@ try {
 
 // ─── Config ────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3456;
+const API_KEY = process.env.API_KEY || null;
 const app = express();
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
@@ -29,14 +30,30 @@ app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
+// ─── API Key Authentication Middleware ─────────────────────────
+function authMiddleware(req, res, next) {
+  if (!API_KEY) return next(); // No key set — public access
+
+  const bearer = req.headers.authorization;
+  const xApiKey = req.headers['x-api-key'];
+
+  const token = bearer?.startsWith('Bearer ') ? bearer.slice(7) : xApiKey;
+
+  if (token === API_KEY) return next();
+  return res.status(401).json({ error: 'Unauthorized: invalid or missing API key' });
+}
+
+app.use('/api', authMiddleware);
+
 // ─── Task Store (in-memory) ────────────────────────────────────
 const tasks = new Map();
 
 class Task {
-  constructor({ prompt, workingDir }) {
+  constructor({ prompt, workingDir, callbackUrl }) {
     this.id = uuidv4();
     this.prompt = prompt;
     this.workingDir = workingDir || process.cwd();
+    this.callbackUrl = callbackUrl || null;
     this.status = 'queued';
     this.output = '';
     this.createdAt = new Date().toISOString();
@@ -52,12 +69,26 @@ class Task {
       id: this.id,
       prompt: this.prompt,
       workingDir: this.workingDir,
+      callbackUrl: this.callbackUrl,
       status: this.status,
       output: this.output,
       createdAt: this.createdAt,
       startedAt: this.startedAt,
       finishedAt: this.finishedAt,
       exitCode: this.exitCode,
+    };
+  }
+
+  toStatus() {
+    const done = ['completed', 'failed', 'stopped'].includes(this.status);
+    return {
+      id: this.id,
+      status: this.status,
+      done,
+      exitCode: this.exitCode,
+      createdAt: this.createdAt,
+      startedAt: this.startedAt,
+      finishedAt: this.finishedAt,
     };
   }
 
@@ -83,20 +114,36 @@ function broadcast(task, message) {
   });
 }
 
+// ─── Webhook notification ─────────────────────────────────────
+function sendWebhook(task) {
+  if (!task.callbackUrl) return;
+  fetch(task.callbackUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(task.toJSON()),
+  }).catch((err) => {
+    console.error(`[Task ${task.id}] Webhook failed:`, err.message);
+  });
+}
+
+// ─── Notify status change (WebSocket + Webhook) ──────────────
+function notifyStatusChange(task, extra = {}) {
+  broadcast(task, { type: 'status', status: task.status, ...extra });
+  sendWebhook(task);
+}
+
 // ─── Run Claude Code INTERACTIVELY via PTY ─────────────────────
-// This spawns a real pseudo-terminal, starts claude in interactive mode,
-// then types the prompt like a human would. The browser xterm.js shows
-// the REAL Claude Code interactive UI.
+// Spawns a real pseudo-terminal, starts claude in interactive mode,
+// types the prompt, detects completion via ❯ idle prompt, then sends /exit.
 function runTask(task) {
   task.status = 'running';
   task.startedAt = new Date().toISOString();
-  broadcast(task, { type: 'status', status: task.status, startedAt: task.startedAt });
+  notifyStatusChange(task, { startedAt: task.startedAt });
 
   const shell = os.platform() === 'win32' ? 'powershell.exe' : '/bin/zsh';
 
   let ptyProcess;
   try {
-    // Spawn a real PTY with a shell
     ptyProcess = pty.spawn(shell, [], {
       name: 'xterm-256color',
       cols: 120,
@@ -110,7 +157,7 @@ function runTask(task) {
     task.finishedAt = new Date().toISOString();
     task.output = `Error: Failed to spawn terminal: ${err.message}\n`;
     broadcast(task, { type: 'output', data: task.output });
-    broadcast(task, { type: 'status', status: task.status, finishedAt: task.finishedAt });
+    notifyStatusChange(task, { finishedAt: task.finishedAt });
     return;
   }
 
@@ -122,20 +169,34 @@ function runTask(task) {
   let claudeReady = false;
   let outputBuffer = '';
 
+  // Completion detection state
+  let postPromptBuffer = '';
+  let claudeWorking = false;
+  let exitSent = false;
+  let completionTimer = null;
+
+  function stripAnsi(str) {
+    return str.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
+  }
+
+  function triggerExit() {
+    if (exitSent) return;
+    exitSent = true;
+    console.log(`[Task ${task.id}] Task complete — sending /exit`);
+    ptyProcess.write('/exit\r');
+    setTimeout(() => { ptyProcess.write('exit\r'); }, 2000);
+  }
+
   // Stream ALL output to browser via WebSocket
   ptyProcess.onData((data) => {
     task.output += data;
     outputBuffer += data;
     broadcast(task, { type: 'output', data });
 
-    // Only start watching for Claude prompts after claude command has been running a bit
-    if (!claudeReady) return;
+    const cleanBuffer = stripAnsi(outputBuffer);
 
-    // Strip ANSI escape codes for reliable matching
-    const cleanBuffer = outputBuffer.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
-
-    // Auto-handle "Trust this folder" prompt — send Enter to accept (Yes is default)
-    if (!trustHandled && /trust|Trust|Do you trust/i.test(cleanBuffer)) {
+    // Auto-handle "Trust this folder" prompt — always active
+    if (!trustHandled && /trust this folder|trust the files|Do you trust/i.test(cleanBuffer)) {
       trustHandled = true;
       outputBuffer = '';
       setTimeout(() => {
@@ -145,9 +206,11 @@ function runTask(task) {
       return;
     }
 
+    // Wait for claudeReady before detecting other prompts
+    if (!claudeReady) return;
+
     // Auto-send the task prompt once Claude Code is ready
-    // Claude Code shows specific patterns when ready for input
-    if (!promptSent && /Tips:|What can I help|How can I help/i.test(cleanBuffer)) {
+    if (!promptSent && /Tips|bypass permissions|What can I help|How can I help/i.test(cleanBuffer)) {
       promptSent = true;
       outputBuffer = '';
       setTimeout(() => {
@@ -157,25 +220,54 @@ function runTask(task) {
           console.log(`[Task ${task.id}] Auto-typed and sent task prompt`);
         }, 300);
       }, 1000);
+      return;
+    }
+
+    // ── Completion detection ─────────────────────────────────────
+    // After prompt is sent, watch for Claude to finish and return to idle ❯ prompt
+    if (promptSent && !exitSent) {
+      postPromptBuffer += data;
+      const cleanPost = stripAnsi(postPromptBuffer);
+
+      if (!claudeWorking) {
+        // Claude starts working when substantial output accumulates (>300 chars)
+        if (cleanPost.length > 300) {
+          claudeWorking = true;
+          postPromptBuffer = '';
+          console.log(`[Task ${task.id}] Claude is working...`);
+        }
+      } else {
+        // Claude was working — look for the ❯ idle prompt returning
+        if (/❯/.test(cleanPost)) {
+          // Debounce: if no new output for 4 seconds after seeing ❯, consider done
+          if (completionTimer) clearTimeout(completionTimer);
+          completionTimer = setTimeout(() => triggerExit(), 4000);
+        } else {
+          // Still receiving output — reset to avoid premature trigger
+          if (completionTimer) { clearTimeout(completionTimer); completionTimer = null; }
+          postPromptBuffer = '';
+        }
+      }
     }
   });
 
   ptyProcess.onExit(({ exitCode }) => {
+    if (completionTimer) clearTimeout(completionTimer);
     task.exitCode = exitCode;
     task.status = exitCode === 0 ? 'completed' : 'failed';
     task.finishedAt = new Date().toISOString();
     task.ptyProcess = null;
-    broadcast(task, { type: 'status', status: task.status, exitCode, finishedAt: task.finishedAt });
+    console.log(`[Task ${task.id}] PTY exited with code ${exitCode} — status: ${task.status}`);
+    notifyStatusChange(task, { exitCode, finishedAt: task.finishedAt });
   });
 
   // Step 1: Wait for shell to be ready, then type the claude command
   setTimeout(() => {
-    // Type the claude command into the terminal — just like a human would
     const claudeCmd = 'claude --dangerously-skip-permissions\r';
     ptyProcess.write(claudeCmd);
     console.log(`[Task ${task.id}] Sent claude command`);
 
-    // Start watching for Claude prompts after a delay (skip shell prompt noise)
+    // Start watching for Claude prompts after a delay
     setTimeout(() => {
       claudeReady = true;
       outputBuffer = '';
@@ -192,20 +284,20 @@ function runTask(task) {
           console.log(`[Task ${task.id}] Fallback: auto-typed task prompt after timeout`);
         }, 300);
       }
-    }, 15000); // 15 second fallback
+    }, 15000);
 
-  }, 1000); // Wait 1 second for shell to be ready
+  }, 1000);
 }
 
 // ─── REST API ──────────────────────────────────────────────────
 app.post('/api/tasks', (req, res) => {
   try {
-    const { prompt, workingDir } = req.body;
+    const { prompt, workingDir, callbackUrl } = req.body;
     if (!prompt || !prompt.trim()) {
       return res.status(400).json({ error: 'prompt is required' });
     }
 
-    const task = new Task({ prompt: prompt.trim(), workingDir });
+    const task = new Task({ prompt: prompt.trim(), workingDir, callbackUrl });
     tasks.set(task.id, task);
     runTask(task);
     res.status(201).json(task.toJSON());
@@ -228,6 +320,12 @@ app.get('/api/tasks/:id', (req, res) => {
   res.json(task.toJSON());
 });
 
+app.get('/api/tasks/:id/status', (req, res) => {
+  const task = tasks.get(req.params.id);
+  if (!task) return res.status(404).json({ error: 'Task not found' });
+  res.json(task.toStatus());
+});
+
 app.post('/api/tasks/:id/stop', (req, res) => {
   const task = tasks.get(req.params.id);
   if (!task) return res.status(404).json({ error: 'Task not found' });
@@ -242,7 +340,7 @@ app.post('/api/tasks/:id/stop', (req, res) => {
   task.status = 'stopped';
   task.finishedAt = new Date().toISOString();
   task.ptyProcess = null;
-  broadcast(task, { type: 'status', status: task.status, finishedAt: task.finishedAt });
+  notifyStatusChange(task, { finishedAt: task.finishedAt });
   res.json(task.toJSON());
 });
 
@@ -311,13 +409,15 @@ server.listen(PORT, () => {
   console.log('║   🚀 Claude Code Runner — Interactive Terminal Mode      ║');
   console.log(`║   📡 http://localhost:${PORT}                               ║`);
   console.log('║   🌐 Remote: http://<your-ip>:' + PORT + '                          ║');
+  console.log(`║   🔑 API Key: ${API_KEY ? 'enabled' : 'disabled (public access)'}                            ║`);
   console.log('║                                                           ║');
-  console.log('║   How it works:                                           ║');
-  console.log('║   1. Submit a task from the browser                       ║');
-  console.log('║   2. Server opens a PTY terminal                          ║');
-  console.log('║   3. Types: claude --dangerously-skip-permissions         ║');
-  console.log('║   4. Then types your task prompt (like a human!)          ║');
-  console.log('║   5. Watch Claude Code run in real-time in the browser    ║');
+  console.log('║   API Endpoints:                                          ║');
+  console.log('║   POST   /api/tasks           — Create a task             ║');
+  console.log('║   GET    /api/tasks           — List all tasks            ║');
+  console.log('║   GET    /api/tasks/:id       — Get task details          ║');
+  console.log('║   GET    /api/tasks/:id/status — Get task status          ║');
+  console.log('║   POST   /api/tasks/:id/stop  — Stop a task              ║');
+  console.log('║   DELETE /api/tasks/:id       — Delete a task             ║');
   console.log('╚═══════════════════════════════════════════════════════════╝');
   console.log('');
 });
