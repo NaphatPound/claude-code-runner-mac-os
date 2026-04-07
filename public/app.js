@@ -68,7 +68,7 @@ function initTerminal() {
     term.writeln('\x1b[38;2;99;140;255m║\x1b[0m  ⚡ \x1b[1mClaude Code Runner\x1b[0m — Interactive Terminal                 \x1b[38;2;99;140;255m║\x1b[0m');
     term.writeln('\x1b[38;2;99;140;255m║\x1b[0m                                                              \x1b[38;2;99;140;255m║\x1b[0m');
     term.writeln('\x1b[38;2;99;140;255m║\x1b[0m  \x1b[33mMode:\x1b[0m Interactive (real Claude Code UI)                     \x1b[38;2;99;140;255m║\x1b[0m');
-    term.writeln('\x1b[38;2;99;140;255m║\x1b[0m  \x1b[33mCmd:\x1b[0m  claude --dangerously-skip-permissions                  \x1b[38;2;99;140;255m║\x1b[0m');
+    term.writeln('\x1b[38;2;99;140;255m║\x1b[0m  \x1b[33mCmd:\x1b[0m  ollama launch claude -- --dangerously-skip-permissions  \x1b[38;2;99;140;255m║\x1b[0m');
     term.writeln('\x1b[38;2;99;140;255m║\x1b[0m                                                              \x1b[38;2;99;140;255m║\x1b[0m');
     term.writeln('\x1b[38;2;99;140;255m║\x1b[0m  Submit a task → server types the command like a human        \x1b[38;2;99;140;255m║\x1b[0m');
     term.writeln('\x1b[38;2;99;140;255m║\x1b[0m  → watch Claude Code run in real-time right here!            \x1b[38;2;99;140;255m║\x1b[0m');
@@ -139,6 +139,50 @@ function subscribeToTask(taskId) {
 }
 
 // ─── API Calls ─────────────────────────────────────────────
+async function fetchModels() {
+  try {
+    const res = await fetch(`${API_BASE}/models`);
+    const models = await res.json();
+    const select = document.getElementById('modelSelect');
+    select.innerHTML = '<option value="">Default</option>';
+
+    // Group models by group field
+    const groups = {};
+    const ungrouped = [];
+    models.forEach((m) => {
+      if (m.group) {
+        if (!groups[m.group]) groups[m.group] = [];
+        groups[m.group].push(m);
+      } else {
+        ungrouped.push(m);
+      }
+    });
+
+    // Render grouped models
+    Object.keys(groups).forEach((groupName) => {
+      const optgroup = document.createElement('optgroup');
+      optgroup.label = groupName;
+      groups[groupName].forEach((m) => {
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        opt.textContent = m.name;
+        optgroup.appendChild(opt);
+      });
+      select.appendChild(optgroup);
+    });
+
+    // Render ungrouped models
+    ungrouped.forEach((m) => {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = m.name;
+      select.appendChild(opt);
+    });
+  } catch (err) {
+    console.error('Failed to fetch models:', err);
+  }
+}
+
 async function fetchTasks() {
   try {
     const res = await fetch(`${API_BASE}/tasks`);
@@ -149,12 +193,12 @@ async function fetchTasks() {
   }
 }
 
-async function createTask(prompt, workingDir) {
+async function createTask(prompt, workingDir, model) {
   try {
     const res = await fetch(`${API_BASE}/tasks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, workingDir: workingDir || undefined }),
+      body: JSON.stringify({ prompt, workingDir: workingDir || undefined, model: model || undefined }),
     });
 
     if (!res.ok) {
@@ -284,6 +328,7 @@ function renderTaskList() {
 
 // ─── Modal ─────────────────────────────────────────────────
 function openModal() {
+  fetchModels();
   document.getElementById('modalOverlay').classList.add('active');
   document.getElementById('taskPrompt').focus();
 }
@@ -336,6 +381,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   connectWebSocket();
   fetchTasks();
+  fetchModels();
 
   // Resize terminal on window resize
   window.addEventListener('resize', () => {
@@ -366,11 +412,12 @@ document.addEventListener('DOMContentLoaded', () => {
     e.preventDefault();
     const prompt = document.getElementById('taskPrompt').value.trim();
     const workingDir = document.getElementById('workingDir').value.trim();
+    const model = document.getElementById('modelSelect').value;
 
     if (!prompt) return;
 
     closeModal();
-    await createTask(prompt, workingDir);
+    await createTask(prompt, workingDir, model);
 
     // On mobile, switch to terminal tab after creating a task
     if (window.innerWidth <= 768) {

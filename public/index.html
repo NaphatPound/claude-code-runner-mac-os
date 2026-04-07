@@ -109,6 +109,13 @@
           <textarea id="taskPrompt" placeholder="Describe what you want Claude Code to do...&#10;&#10;Example: Create a simple Express server with a health check endpoint" rows="6" required></textarea>
         </div>
         <div class="form-group">
+          <label for="modelSelect">Model</label>
+          <select id="modelSelect">
+            <option value="">Default (Claude)</option>
+          </select>
+          <span class="form-hint">AI model to use (passed as --model flag)</span>
+        </div>
+        <div class="form-group">
           <label for="workingDir">Working Directory</label>
           <input type="text" id="workingDir" placeholder="e.g. G:\project\my-project (leave blank for server's CWD)" />
           <span class="form-hint">The directory Claude Code will work in</span>

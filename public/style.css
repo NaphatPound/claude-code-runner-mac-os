@@ -460,7 +460,8 @@ html, body {
 }
 
 textarea,
-input[type="text"] {
+input[type="text"],
+select {
   width: 100%;
   padding: 10px 14px;
   background: var(--bg-primary);
@@ -472,8 +473,27 @@ input[type="text"] {
   transition: all 0.2s;
   resize: vertical;
 }
+select {
+  cursor: pointer;
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='%238b949e' viewBox='0 0 16 16'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  padding-right: 32px;
+}
+select option {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+select optgroup {
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-style: normal;
+  font-weight: 600;
+}
 textarea:focus,
-input[type="text"]:focus {
+input[type="text"]:focus,
+select:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-glow);

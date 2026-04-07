@@ -2,6 +2,53 @@
 
 Base URL: `http://<your-host>:3456`
 
+## Overview
+
+Claude Code Runner is a web-based task runner that executes Claude Code CLI commands via a REST API. Other AI agents, automation scripts, or web services can use this API to:
+
+1. **Create tasks** — send a prompt to Claude Code and have it execute autonomously
+2. **Monitor tasks** — poll for status or stream live output via WebSocket
+3. **Manage tasks** — stop, delete, or list tasks
+
+### How It Works
+
+When you create a task:
+- **Without a model**: runs `claude --dangerously-skip-permissions` (uses default Claude Code)
+- **With a model**: runs `ollama launch claude --model <model> -- --dangerously-skip-permissions` (uses ollama with the specified model)
+
+The server spawns a real terminal (PTY), types the command, feeds your prompt, and captures all output.
+
+---
+
+## Quick Start for AI Agents
+
+### Step 1: Create a Task
+
+```bash
+curl -X POST http://localhost:3456/api/tasks \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "Create a hello world function in index.js",
+    "workingDir": "/path/to/project"
+  }'
+```
+
+### Step 2: Poll Until Done
+
+```bash
+curl http://localhost:3456/api/tasks/<task-id>/status
+```
+
+Response includes `"done": true` when the task is finished.
+
+### Step 3: Get the Output
+
+```bash
+curl http://localhost:3456/api/tasks/<task-id>
+```
+
+Response includes the full terminal `output` field.
+
 ---
 
 ## Authentication
@@ -30,6 +77,90 @@ If `API_KEY` is not set, all endpoints are publicly accessible.
 
 ## Endpoints
 
+### List Models
+
+Get all available AI models.
+
+```
+GET /api/models
+```
+
+**Example request:**
+```bash
+curl http://localhost:3456/api/models
+```
+
+**Response `200 OK`:**
+```json
+[
+  { "id": "minimax-m2.7:cloud", "name": "Minimax M2.7 Cloud" },
+  { "id": "qwen3.5:397b-cloud", "name": "Qwen 3.5 397B Cloud" }
+]
+```
+
+---
+
+### Add a Model
+
+Register a new model at runtime.
+
+```
+POST /api/models
+```
+
+**Request body:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `id` | string | Yes | The model identifier passed to `ollama launch claude --model <id>` |
+| `name` | string | No | Display name. Defaults to the `id` value |
+
+**Example request:**
+```bash
+curl -X POST http://localhost:3456/api/models \
+  -H "Content-Type: application/json" \
+  -d '{"id": "gpt-4o", "name": "GPT-4o"}'
+```
+
+**Response `201 Created`:**
+```json
+{ "id": "gpt-4o", "name": "GPT-4o" }
+```
+
+**Response `409 Conflict`** if the model already exists:
+```json
+{ "error": "Model already exists" }
+```
+
+---
+
+### Remove a Model
+
+Remove a model from the available list.
+
+```
+DELETE /api/models/:id
+```
+
+**Example request:**
+```bash
+curl -X DELETE http://localhost:3456/api/models/gpt-4o
+```
+
+**Response `200 OK`:**
+```json
+{ "success": true }
+```
+
+**Response `404 Not Found`:**
+```json
+{ "error": "Model not found" }
+```
+
+> **Note:** Models added at runtime are stored in memory and will be reset when the server restarts. To persist models, use the `MODELS` environment variable.
+
+---
+
 ### Create a Task
 
 Start a new Claude Code task.
@@ -42,17 +173,41 @@ POST /api/tasks
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `prompt` | string | Yes | The task instruction for Claude Code |
+| `prompt` | string | **Yes** | The task instruction for Claude Code |
+| `model` | string | No | Model ID from `GET /api/models`. When set, runs `ollama launch claude --model <value> -- --dangerously-skip-permissions`. When omitted, runs `claude --dangerously-skip-permissions` (default Claude Code) |
 | `workingDir` | string | No | Absolute path to the working directory. Defaults to the server's `cwd` |
 | `callbackUrl` | string | No | Webhook URL. Receives a POST when the task status changes |
 
-**Example request:**
+**Example 1 — Default Claude Code (no model):**
 ```bash
 curl -X POST http://localhost:3456/api/tasks \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer mysecretkey" \
   -d '{
     "prompt": "Create a hello world function in index.js",
+    "workingDir": "/Users/myuser/myproject"
+  }'
+```
+This runs: `claude --dangerously-skip-permissions`
+
+**Example 2 — With a specific model (via ollama):**
+```bash
+curl -X POST http://localhost:3456/api/tasks \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "Create a hello world function in index.js",
+    "model": "minimax-m2.7:cloud",
+    "workingDir": "/Users/myuser/myproject"
+  }'
+```
+This runs: `ollama launch claude --model minimax-m2.7:cloud -- --dangerously-skip-permissions`
+
+**Example 3 — With webhook callback:**
+```bash
+curl -X POST http://localhost:3456/api/tasks \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "Fix all TypeScript errors",
+    "model": "minimax-m2.7:cloud",
     "workingDir": "/Users/myuser/myproject",
     "callbackUrl": "https://mysite.com/webhooks/claude"
   }'
@@ -64,7 +219,8 @@ curl -X POST http://localhost:3456/api/tasks \
   "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
   "prompt": "Create a hello world function in index.js",
   "workingDir": "/Users/myuser/myproject",
-  "callbackUrl": "https://mysite.com/webhooks/claude",
+  "callbackUrl": null,
+  "model": "minimax-m2.7:cloud",
   "status": "running",
   "output": "",
   "createdAt": "2026-03-23T10:00:00.000Z",
@@ -94,8 +250,7 @@ GET /api/tasks
 
 **Example request:**
 ```bash
-curl http://localhost:3456/api/tasks \
-  -H "Authorization: Bearer mysecretkey"
+curl http://localhost:3456/api/tasks
 ```
 
 **Response `200 OK`:**
@@ -126,8 +281,7 @@ GET /api/tasks/:id
 
 **Example request:**
 ```bash
-curl http://localhost:3456/api/tasks/a1b2c3d4-e5f6-7890-abcd-ef1234567890 \
-  -H "Authorization: Bearer mysecretkey"
+curl http://localhost:3456/api/tasks/a1b2c3d4-e5f6-7890-abcd-ef1234567890
 ```
 
 **Response `200 OK`:**
@@ -136,9 +290,10 @@ curl http://localhost:3456/api/tasks/a1b2c3d4-e5f6-7890-abcd-ef1234567890 \
   "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
   "prompt": "Create a hello world function in index.js",
   "workingDir": "/Users/myuser/myproject",
-  "callbackUrl": "https://mysite.com/webhooks/claude",
+  "callbackUrl": null,
+  "model": "minimax-m2.7:cloud",
   "status": "completed",
-  "output": "...(full terminal output)...",
+  "output": "...(full terminal output with ANSI codes)...",
   "createdAt": "2026-03-23T10:00:00.000Z",
   "startedAt": "2026-03-23T10:00:00.001Z",
   "finishedAt": "2026-03-23T10:02:30.000Z",
@@ -163,8 +318,7 @@ GET /api/tasks/:id/status
 
 **Example request:**
 ```bash
-curl http://localhost:3456/api/tasks/a1b2c3d4-.../status \
-  -H "Authorization: Bearer mysecretkey"
+curl http://localhost:3456/api/tasks/a1b2c3d4-.../status
 ```
 
 **Response `200 OK`:**
@@ -180,12 +334,7 @@ curl http://localhost:3456/api/tasks/a1b2c3d4-.../status \
 }
 ```
 
-The `done` field is `true` when `status` is `completed`, `failed`, or `stopped`. Use it as a simple boolean check:
-
-```js
-const { done, status } = await fetch(`/api/tasks/${id}/status`).then(r => r.json());
-if (done) console.log('Finished with status:', status);
-```
+The `done` field is `true` when `status` is `completed`, `failed`, or `stopped`.
 
 ---
 
@@ -199,8 +348,7 @@ POST /api/tasks/:id/stop
 
 **Example request:**
 ```bash
-curl -X POST http://localhost:3456/api/tasks/a1b2c3d4-.../stop \
-  -H "Authorization: Bearer mysecretkey"
+curl -X POST http://localhost:3456/api/tasks/a1b2c3d4-.../stop
 ```
 
 **Response `200 OK`:** Returns the updated task object with `status: "stopped"`.
@@ -222,8 +370,7 @@ DELETE /api/tasks/:id
 
 **Example request:**
 ```bash
-curl -X DELETE http://localhost:3456/api/tasks/a1b2c3d4-... \
-  -H "Authorization: Bearer mysecretkey"
+curl -X DELETE http://localhost:3456/api/tasks/a1b2c3d4-...
 ```
 
 **Response `200 OK`:**
@@ -245,6 +392,7 @@ If you pass a `callbackUrl` when creating a task, the server will send a `POST` 
   "prompt": "...",
   "workingDir": "...",
   "callbackUrl": "https://mysite.com/webhooks/claude",
+  "model": "minimax-m2.7:cloud",
   "status": "completed",
   "output": "...(full terminal output)...",
   "createdAt": "...",
@@ -318,38 +466,61 @@ ws.onmessage = (event) => {
 
 ---
 
-## Polling Example
+## Complete Examples for AI Agents
 
-If WebSocket is not available, poll using the lightweight `/status` endpoint:
+### Python — Create and Wait for a Task
 
-```js
-async function waitForTask(taskId, apiKey) {
-  const headers = apiKey ? { 'Authorization': `Bearer ${apiKey}` } : {};
+```python
+import requests
+import time
 
-  while (true) {
-    const res = await fetch(`http://localhost:3456/api/tasks/${taskId}/status`, { headers });
-    const task = await res.json();
+BASE = "http://localhost:3456"
+API_KEY = None  # Set if API_KEY is enabled on server
 
-    console.log('Status:', task.status);
+headers = {"Content-Type": "application/json"}
+if API_KEY:
+    headers["Authorization"] = f"Bearer {API_KEY}"
 
-    if (task.done) {
-      return task;
-    }
+# 1. Create a task (default Claude Code)
+res = requests.post(f"{BASE}/api/tasks", json={
+    "prompt": "Add error handling to all API routes",
+    "workingDir": "/Users/myuser/myproject"
+}, headers=headers)
+task = res.json()
+task_id = task["id"]
+print(f"Task created: {task_id}")
 
-    await new Promise(r => setTimeout(r, 2000)); // poll every 2 seconds
-  }
-}
+# 2. Poll until done
+while True:
+    time.sleep(3)
+    status = requests.get(f"{BASE}/api/tasks/{task_id}/status", headers=headers).json()
+    print(f"Status: {status['status']}")
+    if status["done"]:
+        break
+
+# 3. Get full output
+result = requests.get(f"{BASE}/api/tasks/{task_id}", headers=headers).json()
+print(f"Exit code: {result['exitCode']}")
+print(f"Output: {result['output']}")
 ```
 
----
+### Python — Create a Task with a Specific Model
 
-## Full Example: Create and Wait for a Task
+```python
+res = requests.post(f"{BASE}/api/tasks", json={
+    "prompt": "Refactor the database module to use connection pooling",
+    "model": "minimax-m2.7:cloud",
+    "workingDir": "/Users/myuser/myproject"
+}, headers=headers)
+```
+
+### JavaScript/Node.js — Create and Wait for a Task
 
 ```js
 const BASE = 'http://localhost:3456';
-const KEY = 'mysecretkey'; // or null if no API_KEY set
+const KEY = null; // Set if API_KEY is enabled on server
 
-async function runClaude(prompt, workingDir) {
+async function runClaude(prompt, workingDir, model) {
   // 1. Create the task
   const createRes = await fetch(`${BASE}/api/tasks`, {
     method: 'POST',
@@ -357,7 +528,11 @@ async function runClaude(prompt, workingDir) {
       'Content-Type': 'application/json',
       ...(KEY ? { 'Authorization': `Bearer ${KEY}` } : {}),
     },
-    body: JSON.stringify({ prompt, workingDir }),
+    body: JSON.stringify({
+      prompt,
+      workingDir,
+      model: model || undefined  // omit for default Claude Code
+    }),
   });
 
   const task = await createRes.json();
@@ -367,21 +542,51 @@ async function runClaude(prompt, workingDir) {
   while (true) {
     await new Promise(r => setTimeout(r, 3000));
 
-    const statusRes = await fetch(`${BASE}/api/tasks/${task.id}`, {
+    const statusRes = await fetch(`${BASE}/api/tasks/${task.id}/status`, {
       headers: KEY ? { 'Authorization': `Bearer ${KEY}` } : {},
     });
-    const updated = await statusRes.json();
+    const status = await statusRes.json();
+    console.log(`Status: ${status.status}`);
 
-    console.log(`[${updated.status}]`);
-
-    if (['completed', 'failed', 'stopped'].includes(updated.status)) {
-      console.log('Output:', updated.output);
-      return updated;
+    if (status.done) {
+      // 3. Get full output
+      const resultRes = await fetch(`${BASE}/api/tasks/${task.id}`, {
+        headers: KEY ? { 'Authorization': `Bearer ${KEY}` } : {},
+      });
+      return await resultRes.json();
     }
   }
 }
 
-runClaude('Add a README.md to this project', '/Users/myuser/myproject');
+// Use default Claude Code
+await runClaude('Add a README.md', '/Users/myuser/myproject');
+
+// Use a specific model via ollama
+await runClaude('Add a README.md', '/Users/myuser/myproject', 'minimax-m2.7:cloud');
+```
+
+### cURL — Full Workflow
+
+```bash
+# 1. Create task (default Claude Code)
+TASK_ID=$(curl -s -X POST http://localhost:3456/api/tasks \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "List all files", "workingDir": "/tmp/test"}' \
+  | jq -r '.id')
+
+echo "Task: $TASK_ID"
+
+# 2. Poll until done
+while true; do
+  STATUS=$(curl -s http://localhost:3456/api/tasks/$TASK_ID/status)
+  DONE=$(echo $STATUS | jq -r '.done')
+  echo "Status: $(echo $STATUS | jq -r '.status')"
+  [ "$DONE" = "true" ] && break
+  sleep 3
+done
+
+# 3. Get output
+curl -s http://localhost:3456/api/tasks/$TASK_ID | jq '.output'
 ```
 
 ---
@@ -392,3 +597,4 @@ runClaude('Add a README.md to this project', '/Users/myuser/myproject');
 |----------|---------|-------------|
 | `PORT` | `3456` | Port the server listens on |
 | `API_KEY` | *(none)* | If set, all API requests require this key |
+| `MODELS` | *(none)* | Comma-separated list of model IDs to make available (e.g. `minimax-m2.7:cloud,qwen3.5:397b-cloud,gpt-4o`). If not set, uses built-in defaults |

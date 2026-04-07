@@ -22,6 +22,25 @@ try {
 // ─── Config ────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3456;
 const API_KEY = process.env.API_KEY || null;
+
+// Available models — configure via MODELS env var (comma-separated) or edit defaults here
+const DEFAULT_MODELS = [
+  { id: 'claude-opus-4-6', name: 'Claude Opus 4.6', group: 'Claude' },
+  { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', group: 'Claude' },
+  { id: 'claude-haiku-4-5-20251001', name: 'Claude Haiku 4.5', group: 'Claude' },
+  { id: 'minimax-m2.7:cloud', name: 'Minimax M2.7 Cloud', group: 'Other' },
+  { id: 'qwen3.5:397b-cloud', name: 'Qwen 3.5 397B Cloud', group: 'Other' },
+];
+
+function loadModels() {
+  const envModels = process.env.MODELS;
+  if (envModels) {
+    return envModels.split(',').map((m) => m.trim()).filter(Boolean).map((id) => ({ id, name: id }));
+  }
+  return DEFAULT_MODELS;
+}
+
+const availableModels = loadModels();
 const app = express();
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
@@ -49,11 +68,12 @@ app.use('/api', authMiddleware);
 const tasks = new Map();
 
 class Task {
-  constructor({ prompt, workingDir, callbackUrl }) {
+  constructor({ prompt, workingDir, callbackUrl, model }) {
     this.id = uuidv4();
     this.prompt = prompt;
     this.workingDir = workingDir || process.cwd();
     this.callbackUrl = callbackUrl || null;
+    this.model = model || null;
     this.status = 'queued';
     this.output = '';
     this.createdAt = new Date().toISOString();
@@ -70,6 +90,7 @@ class Task {
       prompt: this.prompt,
       workingDir: this.workingDir,
       callbackUrl: this.callbackUrl,
+      model: this.model,
       status: this.status,
       output: this.output,
       createdAt: this.createdAt,
@@ -263,7 +284,9 @@ function runTask(task) {
 
   // Step 1: Wait for shell to be ready, then type the claude command
   setTimeout(() => {
-    const claudeCmd = 'claude --dangerously-skip-permissions\r';
+    const claudeCmd = task.model
+      ? `ollama launch claude --model ${task.model} -- --dangerously-skip-permissions\r`
+      : `claude --dangerously-skip-permissions\r`;
     ptyProcess.write(claudeCmd);
     console.log(`[Task ${task.id}] Sent claude command`);
 
@@ -289,15 +312,41 @@ function runTask(task) {
   }, 1000);
 }
 
+// ─── Models API ───────────────────────────────────────────────
+app.get('/api/models', (req, res) => {
+  res.json(availableModels);
+});
+
+app.post('/api/models', (req, res) => {
+  const { id, name, group } = req.body;
+  if (!id || !id.trim()) {
+    return res.status(400).json({ error: 'id is required' });
+  }
+  const modelId = id.trim();
+  if (availableModels.find((m) => m.id === modelId)) {
+    return res.status(409).json({ error: 'Model already exists' });
+  }
+  const model = { id: modelId, name: (name || modelId).trim(), group: group || null };
+  availableModels.push(model);
+  res.status(201).json(model);
+});
+
+app.delete('/api/models/:id', (req, res) => {
+  const idx = availableModels.findIndex((m) => m.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Model not found' });
+  availableModels.splice(idx, 1);
+  res.json({ success: true });
+});
+
 // ─── REST API ──────────────────────────────────────────────────
 app.post('/api/tasks', (req, res) => {
   try {
-    const { prompt, workingDir, callbackUrl } = req.body;
+    const { prompt, workingDir, callbackUrl, model } = req.body;
     if (!prompt || !prompt.trim()) {
       return res.status(400).json({ error: 'prompt is required' });
     }
 
-    const task = new Task({ prompt: prompt.trim(), workingDir, callbackUrl });
+    const task = new Task({ prompt: prompt.trim(), workingDir, callbackUrl, model: model || null });
     tasks.set(task.id, task);
     runTask(task);
     res.status(201).json(task.toJSON());
@@ -412,12 +461,15 @@ server.listen(PORT, () => {
   console.log(`║   🔑 API Key: ${API_KEY ? 'enabled' : 'disabled (public access)'}                            ║`);
   console.log('║                                                           ║');
   console.log('║   API Endpoints:                                          ║');
-  console.log('║   POST   /api/tasks           — Create a task             ║');
-  console.log('║   GET    /api/tasks           — List all tasks            ║');
-  console.log('║   GET    /api/tasks/:id       — Get task details          ║');
-  console.log('║   GET    /api/tasks/:id/status — Get task status          ║');
-  console.log('║   POST   /api/tasks/:id/stop  — Stop a task              ║');
-  console.log('║   DELETE /api/tasks/:id       — Delete a task             ║');
+  console.log('║   GET    /api/models          — List available models     ║');
+  console.log('║   POST   /api/models          — Add a model              ║');
+  console.log('║   DELETE /api/models/:id      — Remove a model           ║');
+  console.log('║   POST   /api/tasks           — Create a task            ║');
+  console.log('║   GET    /api/tasks           — List all tasks           ║');
+  console.log('║   GET    /api/tasks/:id       — Get task details         ║');
+  console.log('║   GET    /api/tasks/:id/status — Get task status         ║');
+  console.log('║   POST   /api/tasks/:id/stop  — Stop a task             ║');
+  console.log('║   DELETE /api/tasks/:id       — Delete a task            ║');
   console.log('╚═══════════════════════════════════════════════════════════╝');
   console.log('');
 });
